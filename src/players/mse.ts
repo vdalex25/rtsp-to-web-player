@@ -28,7 +28,6 @@ function isMseTypeSupported(mimeCodec: string): boolean {
 
 export function initMsePlayer(ctx: PlayerContext, source: string): PlayerController {
   const { video, options, showOverlay, debugLogger } = ctx;
-	console.log(video.attributes)
   const hidden = getDocumentHidden();
 
   let MSE: MediaSource | null = getMediaSource(video);

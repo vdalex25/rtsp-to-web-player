@@ -17,6 +17,7 @@ export default class RTSPtoWEBPlayer {
 	presets = null;
 	audio_tracks = null;
 	switchFlag = false;
+	overlay = document.createElement('div');
 	user_state = {
 		paused: false,
 	};
@@ -40,7 +41,6 @@ export default class RTSPtoWEBPlayer {
 			// for option "relay" need use  turn server
 		},
 		debug: false,
-		getPresets: null,
 		onResolutionChange: null,
 		latency: null,
 		onWsClose: null,
@@ -69,6 +69,9 @@ export default class RTSPtoWEBPlayer {
 		this.player = document.createElement('div');
 		this.player.classList.add('RTSPtoWEBPlayer');
 		this.player.append(this.video);
+
+		this.overlay.classList.add('RTSPtoWEBPlayer-overlay', 'display-n');
+		this.player.append(this.overlay);
 	};
 
 	attachTo = element => {
@@ -81,6 +84,7 @@ export default class RTSPtoWEBPlayer {
 	};
 
 	load = source => {
+		this.hideOverlay();
 		this.options.source = source;
 		this.destroy();
 		const sourceType = new URL(this.options.source);
@@ -99,12 +103,6 @@ export default class RTSPtoWEBPlayer {
 			if (this.options.source.indexOf('webrtc') !== -1) {
 				this.currentPlayerType = 'ws-rtc';
 				this.webRtcOverSocket();
-			} else if (
-				this.options.source.indexOf('on-air') !== -1 ||
-				this.options.source.indexOf('preview') !== -1
-			) {
-				this.currentPlayerType = 'ws-new';
-				this.newMsePlayer();
 			} else {
 				this.currentPlayerType = 'ws';
 				this.msePlayer();
@@ -112,21 +110,6 @@ export default class RTSPtoWEBPlayer {
 		} else {
 			this.currentPlayerType = null;
 		}
-	};
-
-	newMsePlayer = () => {
-		this.webSocket = new WebSocket(this.options.source);
-
-		this.webSocket.onclose = e => {
-			if (typeof this.options.onWsClose === 'function') {
-				this.options.onWsClose(e.code, e.reason);
-			}
-			this.debugLogger(e);
-		};
-
-		this.webSocket.onmessage = ({data}) => {
-			this.messageHandlerMSE(data);
-		};
 	};
 
 	webRtcOverSocket = () => {
@@ -152,26 +135,6 @@ export default class RTSPtoWEBPlayer {
 	webRtcSocketMessageHandler = data => {
 		data = JSON.parse(data);
 		switch (data.method) {
-			case 'meta_response':
-				this.presets = data.payload.streams;
-				if (typeof this.options.getPresets === 'function') {
-					this.options.getPresets(this.presets, data.payload.audio_tracks);
-				}
-				const arr_video = data.payload.streams.filter(item => {
-					return item.default;
-				});
-				const arr_audio = data.payload.audio_tracks.filter(item => {
-					return item.default;
-				});
-				const default_video = arr_video.length > 0 ? arr_video[0].idx : data.payload.streams[0].idx;
-				const default_audio =
-					arr_audio.length > 0 ? arr_audio[0].idx : data.payload.audio_tracks[0].idx;
-
-				this.user_state.video_track_id = default_video;
-				this.user_state.audio_track_id = default_audio;
-				//создаем локальный оффер
-				this.webRtcSocketOffer();
-				break;
 			case 'offer':
 				this.webrtc.setRemoteDescription(new RTCSessionDescription(data.payload));
 				break;
@@ -193,119 +156,6 @@ export default class RTSPtoWEBPlayer {
 			offerToReceiveVideo: true,
 		});
 		await this.webrtc.setLocalDescription(offer);
-	};
-
-	messageHandlerMSE = data => {
-		if (typeof data === 'string') {
-			try {
-				data = JSON.parse(data);
-				switch (data.method) {
-					case 'play_response':
-						break;
-					case 'meta_response':
-						this.presets = data.payload.streams;
-						if (typeof this.options.getPresets === 'function') {
-							this.options.getPresets(this.presets, data.payload.audio_tracks);
-						}
-						const arr_video = data.payload.streams.filter(item => {
-							return item.default;
-						});
-
-						const arr_audio = data.payload.audio_tracks.filter(item => {
-							return item.default;
-						});
-						const default_video =
-							arr_video.length > 0 ? arr_video[0].idx : data.payload.streams[0].idx;
-						const default_audio =
-							arr_audio.length > 0 ? arr_audio[0].idx : data.payload.audio_tracks[0].idx;
-
-						this.user_state.video_track_id = default_video;
-						this.user_state.audio_track_id = default_audio;
-
-						this.playPresetMSE(default_video, default_audio);
-						break;
-					default:
-						console.log(data.method);
-						return;
-				}
-
-				if (data.method === 'play_response') {
-				} else {
-				}
-			} catch (e) {
-				this.debugLogger(e);
-			}
-		} else if (typeof data === 'object') {
-			data.arrayBuffer().then(packet => {
-				this.readPacket(packet);
-			});
-			//
-		}
-	};
-
-	getPresets = () => {
-		return this.presets;
-	};
-
-	playPresetMSE = (videoIdx, audioIdx) => {
-		this.codec = this.presets.filter(item => item.idx === videoIdx)[0].codecs;
-		const answer = JSON.stringify({
-			method: 'user_state',
-			payload: this.user_state,
-		});
-		this.MSE = new MediaSource();
-		this.video.src = window.URL.createObjectURL(this.MSE);
-		this.MSE.addEventListener('sourceopen', () => {
-			this.MSESourceBuffer = this.MSE.addSourceBuffer(`video/mp4; codecs="${this.codec}"`);
-			this.MSESourceBuffer.mode = 'segments';
-			this.MSESourceBuffer.addEventListener('updateend', this.pushPacket);
-			this.webSocket.send(answer);
-		});
-	};
-
-	switchStream = index => {
-		this.codec = this.presets[index].codecs;
-		this.user_state.video_track_id = this.presets[index].idx;
-		if (this.webRtcSocket) {
-			this.webRtcSocket.send(
-				JSON.stringify({
-					method: 'user_state',
-					payload: this.user_state,
-				}),
-			);
-		} else {
-			this.switchFlag = true;
-			this.webSocket.send(
-				JSON.stringify({
-					method: 'user_state',
-					payload: this.user_state,
-				}),
-			);
-			this.MSESourceBuffer.timestampOffset = this.MSESourceBuffer.appendWindowStart =
-				this.MSESourceBuffer.buffered.end(this.MSESourceBuffer.buffered.length - 1);
-		}
-	};
-
-	switchAudio = idx => {
-		this.user_state.audio_track_id = idx;
-		if (this.webRtcSocket) {
-			this.webRtcSocket.send(
-				JSON.stringify({
-					method: 'user_state',
-					payload: this.user_state,
-				}),
-			);
-		} else {
-			this.webSocket.send(
-				JSON.stringify({
-					method: 'set_audio_track',
-					payload: {
-						audio_track_id: idx,
-					},
-				}),
-			);
-			this.video.currentTime += 0.01;
-		}
 	};
 
 	addMseListeners = () => {
@@ -330,8 +180,11 @@ export default class RTSPtoWEBPlayer {
 				if (this.codec === null) {
 					this.codec = new TextDecoder('utf-8').decode(new Uint8Array(data).slice(1));
 					const mimeCodec = 'video/mp4; codecs="' + this.codec + '"';
-					if(!this.mseIsTypeSupported(mimeCodec)){
-						console.warn('No decoders for requested formats: '+mimeCodec);
+					if (!this.mseIsTypeSupported(mimeCodec)) {
+						this.showOverlay(
+							`Your browser does not support this codec: ${mimeCodec}. Please use a modern browser.`,
+						);
+						console.warn('No decoders for requested formats: ' + mimeCodec);
 						this.webSocket.close(1000);
 						return;
 					}
@@ -391,6 +244,7 @@ export default class RTSPtoWEBPlayer {
 
 	pushPacket = () => {
 		if (!this.MSESourceBuffer.updating) {
+			this.clearBuffer();
 			if (this.turn.length > 0) {
 				const packet = this.turn.shift();
 				try {
@@ -400,6 +254,25 @@ export default class RTSPtoWEBPlayer {
 				}
 			} else {
 				this.MSEStreamingStarted = false;
+			}
+		}
+	};
+
+	clearBuffer = () => {
+		if (this.MSESourceBuffer && !this.MSESourceBuffer.updating) {
+			try {
+				const buffered = this.MSESourceBuffer.buffered;
+				if (buffered.length > 0) {
+					const start = buffered.start(buffered.length - 1);
+					const end = this.video.currentTime - 10; // Оставляем 10 секунд запаса перед текущим моментом
+
+					if (end > start) {
+						this.MSESourceBuffer.remove(start, end);
+						this.debugLogger(`Buffer cleared from ${start} to ${end}`);
+					}
+				}
+			} catch (e) {
+				this.debugLogger('Error clearing buffer:', e);
 			}
 		}
 	};
@@ -419,14 +292,20 @@ export default class RTSPtoWEBPlayer {
 			this.video.src = this.options.source;
 		} else if (Hls.isSupported()) {
 			this.hls = new Hls(this.options.hlsjsconfig);
-			this.hls.on(Hls.Events.ERROR, function (event, data) {
-				if(data?.error?.name === 'NotSupportedError'){
-					console.warn('No decoders for requested formats: '+data?.mimeType);
+			this.hls.on(Hls.Events.ERROR, (event, data) => {
+				if (data?.error?.name === 'NotSupportedError') {
+					this.showOverlay(
+						`Your browser does not support this codec: ${data?.mimeType}. Please use a modern browser.`,
+					);
+					console.warn('No decoders for requested formats: ' + data?.mimeType);
 				}
-				if(data.details==='levelEmptyError'){
+				if (data.details === 'levelEmptyError') {
+					this.showOverlay(
+						`Playlist is empty! It looks like there is no archive for the requested time period. `,
+					);
 					console.warn(data.reason);
 				}
-			})
+			});
 			this.hls.loadSource(this.options.source);
 			this.hls.attachMedia(this.video);
 		} else {
@@ -466,11 +345,14 @@ export default class RTSPtoWEBPlayer {
 		if (window.MediaSource) {
 			return new window.MediaSource();
 		}
-	}
+	};
 
-	mseIsTypeSupported = function(mimeCodec) {
-		return ('MediaSource' in window && MediaSource.isTypeSupported(mimeCodec))||('ManagedMediaSource' in window && window.ManagedMediaSource.isTypeSupported(mimeCodec))
-	}
+	mseIsTypeSupported = function (mimeCodec) {
+		return (
+			('MediaSource' in window && MediaSource.isTypeSupported(mimeCodec)) ||
+			('ManagedMediaSource' in window && window.ManagedMediaSource.isTypeSupported(mimeCodec))
+		);
+	};
 
 	handleNegotiationNeeded = async e => {
 		/*
@@ -616,6 +498,7 @@ export default class RTSPtoWEBPlayer {
 				break;
 		}
 	};
+
 	iceconnectionstatechange = () => {
 		this.debugLogger('iceconnectionstatechange\n', this.webrtc.iceConnectionState);
 	};
@@ -654,7 +537,6 @@ export default class RTSPtoWEBPlayer {
 					break;
 
 				case 'ws':
-				case 'ws-new':
 					this.webSocket.onerror = null;
 					this.webSocket.onopen = null;
 					this.webSocket.onmessage = null;
@@ -739,6 +621,17 @@ export default class RTSPtoWEBPlayer {
 		const dataURL = canvas.toDataURL();
 		canvas.remove();
 		return dataURL;
+	};
+
+	showOverlay = (text = '') => {
+		if (text !== '') {
+			this.overlay.innerHTML = text;
+			this.overlay.classList.remove('display-n');
+		}
+	};
+
+	hideOverlay = () => {
+		this.overlay.classList.add('display-n');
 	};
 
 	debugLogger = (...arg) => {

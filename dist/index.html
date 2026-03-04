@@ -30,23 +30,14 @@
 </div>
 </body>
 <script>
-
     const options = {
         parentElement: document.getElementById('player'),
         autoplay: true,
+        muted: true,
         debug: true,
         onWsClose: (code,reason)=>{
             console.log(code,reason);
         },
-        getPresets: (video, audio) => {
-            document.getElementById("control").innerHTML = '';
-            for (let i = 0; i < video.length; i++) {
-                const button = document.createElement('button');
-                button.onclick = () => player.switchStream(i);
-                button.innerHTML = video[i].idx;
-                document.getElementById("control").append(button);
-            }
-        }
     };
 
     const player = new RTSPtoWEBPlayer(options);

@@ -31,46 +31,66 @@ export function initMsePlayer(ctx: PlayerContext, source: string): PlayerControl
   const hidden = getDocumentHidden();
 
   let MSE: MediaSource | null = getMediaSource(video);
-  let MSEStreamingStarted = false;
   let MSESourceBuffer: SourceBuffer | null = null;
-  const turn: ArrayBuffer[] = [];
+  let streamController: ReadableStreamDefaultController<ArrayBuffer> | null = null;
+  const packetStream = new ReadableStream<ArrayBuffer>({
+    start(controller) {
+      streamController = controller;
+    },
+  });
+  const streamReader = packetStream.getReader();
   let codec: string | null = null;
   let webSocket: WebSocket | null = null;
+  const appendQueue: ArrayBuffer[] = [];
 
   const objectUrl = URL.createObjectURL(MSE);
   video.src = objectUrl;
 
-  function pushPacket(): void {
-    if (!MSESourceBuffer!.updating) {
-      clearBuffer();
-      if (turn.length > 0) {
-        const packet = turn.shift()!;
-        try {
-          MSESourceBuffer!.appendBuffer(packet);
-        } catch (err) {
-          debugLogger(err);
+  function tryClearBuffer(): boolean {
+    if (!MSESourceBuffer || MSESourceBuffer.updating) return false;
+    try {
+      const buffered = MSESourceBuffer.buffered;
+      if (buffered.length > 0) {
+        const start = buffered.start(buffered.length - 1);
+        const end = video.currentTime - 10;
+        if (end > start) {
+          MSESourceBuffer.remove(start, end);
+          return true;
         }
-      } else {
-        MSEStreamingStarted = false;
       }
+    } catch (e) {
+      debugLogger('Error clearing buffer:', e);
+    }
+    return false;
+  }
+
+  async function processQueue(): Promise<void> {
+    if (!MSESourceBuffer || MSESourceBuffer.updating) return;
+    if (tryClearBuffer()) return;
+    if (appendQueue.length === 0) return;
+    try {
+      const value = appendQueue.shift()!;
+      MSESourceBuffer.appendBuffer(value);
+    } catch (err) {
+      debugLogger(err);
     }
   }
 
-  function clearBuffer(): void {
-    if (MSESourceBuffer && !MSESourceBuffer.updating) {
-      try {
-        const buffered = MSESourceBuffer.buffered;
-        if (buffered.length > 0) {
-          const start = buffered.start(buffered.length - 1);
-          const end = video.currentTime - 10;
-          if (end > start) {
-            MSESourceBuffer.remove(start, end);
-          }
-        }
-      } catch (e) {
-        debugLogger('Error clearing buffer:', e);
-      }
+  async function pushPacket(): Promise<void> {
+    if (!MSESourceBuffer) return;
+    if (MSESourceBuffer.updating) return;
+    try {
+      const { value, done } = await streamReader.read();
+      if (done || value == null) return;
+      appendQueue.push(value);
+      await processQueue();
+    } catch (err) {
+      debugLogger(err);
     }
+  }
+
+  function onSourceBufferUpdateEnd(): void {
+    void processQueue();
   }
 
   function readPacket(packet: ArrayBuffer): void {
@@ -86,17 +106,8 @@ export function initMsePlayer(ctx: PlayerContext, source: string): PlayerControl
         video.currentTime = video.buffered.end(video.buffered.length - 1);
       }
     }
-    if (!MSEStreamingStarted) {
-      try {
-        MSESourceBuffer!.appendBuffer(packet);
-        MSEStreamingStarted = true;
-      } catch (e) {
-        debugLogger(e);
-      }
-      return;
-    }
-    turn.push(packet);
-    pushPacket();
+    streamController?.enqueue(packet);
+    void pushPacket();
   }
 
   function websocketEvents(): void {
@@ -119,7 +130,7 @@ export function initMsePlayer(ctx: PlayerContext, source: string): PlayerControl
                 if (MSESourceBuffer) {
                   MSESourceBuffer.mode = 'segments';
                   MSE.duration = Infinity;
-                  MSESourceBuffer.addEventListener('updateend', pushPacket);
+                  MSESourceBuffer.addEventListener('updateend', onSourceBufferUpdateEnd);
                 }
                 readPacket(data);
               }
@@ -129,7 +140,7 @@ export function initMsePlayer(ctx: PlayerContext, source: string): PlayerControl
 							readPacket(data as ArrayBuffer);
 							break;
 						default:
-							//console.warn('unsupported kind', probeResult.kind);
+							console.warn('unsupported kind', probeResult);
 							break;
 					}
 				}else{
@@ -161,7 +172,9 @@ export function initMsePlayer(ctx: PlayerContext, source: string): PlayerControl
         webSocket.close(1000);
         webSocket = null;
       }
-      turn.length = 0;
+      streamController?.close();
+      streamController = null;
+      void streamReader.cancel();
       codec = null;
       MSESourceBuffer = null;
       MSE = null;

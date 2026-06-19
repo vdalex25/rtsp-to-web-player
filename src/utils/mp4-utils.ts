@@ -225,6 +225,25 @@ function extractCodecsFromMoov(
 									} else {
 										videoCodec = stype;
 									}
+								} else if (stype === 'av01') {
+									const av1C = findChildBoxInSampleEntry(dv, entry, 'av1C', true);
+									if (av1C) {
+										const base = av1C.start + 8;
+										// av1C layout: marker+version(1 byte), seq_profile(3b)+seq_level_idx_0(5b), seq_tier_0(1b)+high_bitdepth(1b)+twelve_bit(1b)+...
+										const b1 = readUint8(dv, base + 1);
+										const b2 = readUint8(dv, base + 2);
+										const profile = (b1 >> 5) & 0x7;
+										const level = b1 & 0x1f;
+										const tier = (b2 >> 7) & 0x1 ? 'H' : 'M';
+										const highBitdepth = (b2 >> 6) & 0x1;
+										const twelveBit = (b2 >> 5) & 0x1;
+										const bitDepth = highBitdepth ? (twelveBit ? 12 : 10) : 8;
+										const ll = level.toString().padStart(2, '0');
+										const dd = bitDepth.toString().padStart(2, '0');
+										videoCodec = `av01.${profile}.${ll}${tier}.${dd}`;
+									} else {
+										videoCodec = 'av01';
+									}
 								}
 							}
 

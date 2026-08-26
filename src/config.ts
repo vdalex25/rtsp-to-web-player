@@ -8,6 +8,8 @@ export const defaultOptions: Required<RTSPtoWEBPlayerOptions> = {
 	autoplay: true,
 	loop: false,
 	hlsjsconfig: {},
+	shakaconfig: {},
+	playback: null,
 	webrtcconfig: {
 		iceServers: [
 			{urls: ['stun:stun.l.google.com:19302']},

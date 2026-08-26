@@ -9,6 +9,7 @@ import {
 	initHlsPlayer,
 	initMp4Player,
 	initMsePlayer,
+	initShakaPlayer,
 	initWebRtcPlayer,
 	type PlayerController,
 	type PlayerContext,
@@ -83,7 +84,10 @@ export default class RTSPtoWEBPlayer {
 		if (sourceType.protocol === 'http:' || sourceType.protocol === 'https:') {
 			if (source.indexOf('m3u8') !== -1) {
 				this.currentPlayerType = 'hls';
-				this.currentPlayer = initHlsPlayer(ctx, source);
+				this.currentPlayer =
+					this.options.playback === 'shaka'
+						? initShakaPlayer(ctx, source)
+						: initHlsPlayer(ctx, source);
 			} else if (source.indexOf('.mp4') !== -1) {
 				this.currentPlayerType = 'mp4';
 				this.currentPlayer = initMp4Player(ctx, source);

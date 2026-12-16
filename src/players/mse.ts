@@ -1,5 +1,5 @@
 import type { PlayerContext, PlayerController } from './types';
-import {probeMp4} from '../utils/mp4-utils';
+import {probeMp4, listTopBoxes, listTracks, inspectFtyp, hasBoxInMoov, toHexDump, patchInitSegmentTkhd, readTkhdDimensions} from '../utils/mp4-utils';
 
 type DocumentHiddenKey = 'hidden' | 'msHidden' | 'webkitHidden';
 
@@ -26,33 +26,50 @@ function isMseTypeSupported(mimeCodec: string): boolean {
   return Boolean(w?.ManagedMediaSource?.isTypeSupported?.(mimeCodec));
 }
 
+/** Seconds of already played media to keep behind the playhead. */
+const BACK_BUFFER = 10;
+/**
+ * Same, when the buffer is full. remove() also drops frames up to the next
+ * keyframe, so this must stay longer than a typical GOP.
+ */
+const BACK_BUFFER_MIN = 5;
+/** Memory cap for packets waiting for buffer space, e.g. during a long pause. */
+const MAX_QUEUE_BYTES = 100 * 1024 * 1024;
+
+interface Packet {
+  bytes: ArrayBuffer;
+  /** Set for init segments: the type the SourceBuffer must have from here on. */
+  mimeCodec?: string;
+}
+
 export function initMsePlayer(ctx: PlayerContext, source: string): PlayerController {
   const { video, options, showOverlay, debugLogger } = ctx;
   const hidden = getDocumentHidden();
 
   let MSE: MediaSource | null = getMediaSource(video);
   let MSESourceBuffer: SourceBuffer | null = null;
-  let streamController: ReadableStreamDefaultController<ArrayBuffer> | null = null;
-  const packetStream = new ReadableStream<ArrayBuffer>({
+  let streamController: ReadableStreamDefaultController<Packet> | null = null;
+  const packetStream = new ReadableStream<Packet>({
     start(controller) {
       streamController = controller;
     },
   });
   const streamReader = packetStream.getReader();
-  let codec: string | null = null;
+  let currentMimeCodec: string | null = null;
   let webSocket: WebSocket | null = null;
-  const appendQueue: ArrayBuffer[] = [];
+  const appendQueue: Packet[] = [];
+  let queuedBytes = 0;
 
   const objectUrl = URL.createObjectURL(MSE);
   video.src = objectUrl;
 
-  function tryClearBuffer(): boolean {
+  function tryClearBuffer(backBuffer = BACK_BUFFER): boolean {
     if (!MSESourceBuffer || MSESourceBuffer.updating) return false;
     try {
       const buffered = MSESourceBuffer.buffered;
       if (buffered.length > 0) {
-        const start = buffered.start(buffered.length - 1);
-        const end = video.currentTime - 10;
+        const start = buffered.start(0);
+        const end = video.currentTime - backBuffer;
         if (end > start) {
           MSESourceBuffer.remove(start, end);
           return true;
@@ -64,37 +81,113 @@ export function initMsePlayer(ctx: PlayerContext, source: string): PlayerControl
     return false;
   }
 
-  async function processQueue(): Promise<void> {
+  function processQueue(): void {
     if (!MSESourceBuffer || MSESourceBuffer.updating) return;
     if (tryClearBuffer()) return;
     if (appendQueue.length === 0) return;
+    const packet = appendQueue.shift()!;
+    const { bytes, mimeCodec } = packet;
+    queuedBytes -= bytes.byteLength;
     try {
-      const value = appendQueue.shift()!;
-      MSESourceBuffer.appendBuffer(value);
+      if (mimeCodec && mimeCodec !== currentMimeCodec) {
+        try {
+          MSESourceBuffer.changeType(mimeCodec);
+          currentMimeCodec = mimeCodec;
+        } catch (e) {
+          debugLogger('MSE: changeType failed', e);
+          failPlayback(`Failed to switch codec: ${mimeCodec}`);
+          return;
+        }
+      }
+      MSESourceBuffer.appendBuffer(bytes);
     } catch (err) {
-      debugLogger(err);
+      if ((err as DOMException)?.name === 'QuotaExceededError') {
+        // Keep the packet; retried on updateend, or on timeupdate once there is
+        // played media to remove.
+        appendQueue.unshift(packet);
+        queuedBytes += bytes.byteLength;
+        tryClearBuffer(BACK_BUFFER_MIN);
+      } else {
+        debugLogger(err);
+      }
     }
   }
 
-  async function pushPacket(): Promise<void> {
-    if (!MSESourceBuffer) return;
-    if (MSESourceBuffer.updating) return;
+  /** Drops the oldest waiting media when over the cap, never init segments. */
+  function limitQueue(): void {
+    let dropped = 0;
+    for (let i = 0; queuedBytes > MAX_QUEUE_BYTES && i < appendQueue.length; ) {
+      if (appendQueue[i].mimeCodec) {
+        i += 1;
+        continue;
+      }
+      queuedBytes -= appendQueue.splice(i, 1)[0].bytes.byteLength;
+      dropped += 1;
+    }
+    if (dropped) debugLogger('MSE: queue overflow, dropped packets:', dropped);
+  }
+
+  async function readerLoop(): Promise<void> {
     try {
-      const { value, done } = await streamReader.read();
-      if (done || value == null) return;
-      appendQueue.push(value);
-      await processQueue();
+      while (true) {
+        const { value, done } = await streamReader.read();
+        if (done || value == null) return;
+        appendQueue.push(value);
+        queuedBytes += value.bytes.byteLength;
+        limitQueue();
+        processQueue();
+      }
     } catch (err) {
       debugLogger(err);
     }
   }
 
   function onSourceBufferUpdateEnd(): void {
-    void processQueue();
+    processQueue();
   }
 
-  function readPacket(packet: ArrayBuffer): void {
-    if (video.buffered && video.currentTime > 0) {
+  /**
+   * Stops playback on an error that reconnecting cannot fix. onWsClose is not
+   * called on purpose: clients reconnect from it and would loop forever.
+   */
+  function failPlayback(message: string): void {
+    showOverlay(message);
+    appendQueue.length = 0;
+    queuedBytes = 0;
+    if (webSocket) {
+      webSocket.onmessage = null;
+      webSocket.onclose = null;
+      webSocket.close(1000);
+      webSocket = null;
+    }
+  }
+
+  function openSourceBuffer(mimeCodec: string): boolean {
+    try {
+      MSESourceBuffer = MSE!.addSourceBuffer(mimeCodec);
+    } catch (e) {
+      debugLogger('MSE: addSourceBuffer failed', e);
+      failPlayback('Failed to initialize video playback.');
+      return false;
+    }
+    currentMimeCodec = mimeCodec;
+    MSESourceBuffer.mode = 'segments';
+    try {
+      MSE!.duration = Infinity;
+    } catch (e) {
+      /* Firefox may reject on empty MediaSource */
+      debugLogger('MSE: set duration failed', e);
+    }
+    MSESourceBuffer.addEventListener('updateend', onSourceBufferUpdateEnd);
+    MSESourceBuffer.addEventListener('error', (e) => {
+      debugLogger('MSE: SourceBuffer error', e);
+    });
+    void readerLoop();
+    return true;
+  }
+
+  function readPacket(packet: Packet): void {
+    if (video.buffered.length > 0 && video.currentTime > 0) {
       if (typeof options.latency === 'function') {
         options.latency(
           video.buffered.length,
@@ -107,7 +200,6 @@ export function initMsePlayer(ctx: PlayerContext, source: string): PlayerControl
       }
     }
     streamController?.enqueue(packet);
-    void pushPacket();
   }
 
   function websocketEvents(): void {
@@ -123,21 +215,42 @@ export function initMsePlayer(ctx: PlayerContext, source: string): PlayerControl
 				if (data instanceof ArrayBuffer) {
 					const probeResult = probeMp4(data);
 					switch (probeResult.kind) {
-						case 'init':
-							codec = probeResult.codecs as string;
-              if(MSE){
-                MSESourceBuffer = MSE!.addSourceBuffer(`video/mp4; codecs="${codec}"`);
-                if (MSESourceBuffer) {
-                  MSESourceBuffer.mode = 'segments';
-                  MSE.duration = Infinity;
-                  MSESourceBuffer.addEventListener('updateend', onSourceBufferUpdateEnd);
+						case 'init': {
+							const codec = probeResult.codecs;
+							const tkhdBefore = readTkhdDimensions(data);
+							const patched = patchInitSegmentTkhd(data);
+							const tkhdAfter = readTkhdDimensions(patched);
+							debugLogger('init segment', {
+								probeResult,
+								byteLength: data.byteLength,
+								firstBoxes: listTopBoxes(data),
+								tracks: listTracks(data),
+								ftyp: inspectFtyp(data),
+								hasMvex: hasBoxInMoov(data, 'mvex'),
+								tkhdBefore,
+								tkhdAfter,
+								tkhdPatched: patched !== data,
+								hex: toHexDump(data, 690),
+							});
+              if (MSE) {
+                const mimeCodec = `video/mp4; codecs="${codec}"`;
+                if (!codec || !isMseTypeSupported(mimeCodec)) {
+                  debugLogger('MSE: unsupported codec', mimeCodec);
+                  failPlayback(
+                    `Your browser does not support this codec: ${codec ?? 'unknown'}. Please use a modern browser.`
+                  );
+                  return;
                 }
-                readPacket(data);
+                // A repeated init segment reuses the SourceBuffer; a codec change
+                // is applied in processQueue, after the packets queued before it.
+                if (!MSESourceBuffer && !openSourceBuffer(mimeCodec)) return;
+                readPacket({ bytes: patched, mimeCodec });
               }
 
 							break;
+						}
 						case 'media':
-							readPacket(data as ArrayBuffer);
+							readPacket({ bytes: data });
 							break;
 						default:
 							console.warn('unsupported kind', probeResult);
@@ -161,9 +274,11 @@ export function initMsePlayer(ctx: PlayerContext, source: string): PlayerControl
   }
 
   MSE.addEventListener('sourceopen', sourceOpenHandler);
+  video.addEventListener('timeupdate', processQueue);
 
   return {
     destroy() {
+      video.removeEventListener('timeupdate', processQueue);
       if (webSocket) {
         webSocket.onerror = null;
         webSocket.onopen = null;
@@ -175,7 +290,9 @@ export function initMsePlayer(ctx: PlayerContext, source: string): PlayerControl
       streamController?.close();
       streamController = null;
       void streamReader.cancel();
-      codec = null;
+      currentMimeCodec = null;
+      appendQueue.length = 0;
+      queuedBytes = 0;
       MSESourceBuffer = null;
       MSE = null;
       if (objectUrl) URL.revokeObjectURL(objectUrl);

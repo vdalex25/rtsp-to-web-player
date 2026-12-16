@@ -1,5 +1,6 @@
 import shaka from 'shaka-player';
 import type { PlayerContext, PlayerController } from './types';
+import { fixNonMonotonicTsTimestamps } from '../utils/ts-utils';
 
 export function initShakaPlayer(ctx: PlayerContext, source: string): PlayerController {
   const { video, options, showOverlay, debugLogger } = ctx;
@@ -14,9 +15,28 @@ export function initShakaPlayer(ctx: PlayerContext, source: string): PlayerContr
   const player = new shaka.Player();
   player.attach(video);
 
+  const { mimeType, ...shakaConfig } = options.shakaconfig ?? {};
+  if (Object.keys(shakaConfig).length) {
+    player.configure(shakaConfig as shaka.extern.PlayerConfiguration);
+  }
+
   let emptyPlaylistDetected = false;
 
   player.getNetworkingEngine()!.registerResponseFilter((type, response) => {
+    if (type === shaka.net.NetworkingEngine.RequestType.SEGMENT) {
+      // Shaka's TS transmuxer turns backwards DTS jumps into ~13h sample
+      // durations, so make TS timestamps monotonic before it sees them.
+      const raw = response.data;
+      const bytes = ArrayBuffer.isView(raw)
+        ? new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength)
+        : new Uint8Array(raw);
+      const fixed = fixNonMonotonicTsTimestamps(bytes);
+      if (fixed) {
+        debugLogger(`[shaka] fixed ${fixed} non-monotonic TS timestamps in ${response.uri}`);
+      }
+      return;
+    }
+
     if (type === shaka.net.NetworkingEngine.RequestType.MANIFEST) {
       const text = new TextDecoder().decode(response.data as ArrayBuffer);
       const isHLS = text.trimStart().startsWith('#EXTM3U');
@@ -49,7 +69,7 @@ export function initShakaPlayer(ctx: PlayerContext, source: string): PlayerContr
   });
 
   player
-    .load(source, undefined, options.shakaconfig?.mimeType as string | undefined)
+    .load(source, undefined, mimeType as string | undefined)
     .catch((err: unknown) => {
       if (emptyPlaylistDetected) return;
       const e = err as { message?: string; code?: number };

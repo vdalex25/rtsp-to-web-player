@@ -9,13 +9,20 @@ import {
 	initHlsPlayer,
 	initMp4Player,
 	initMsePlayer,
+	initMsePlayerMux,
 	initShakaPlayer,
 	initWebRtcPlayer,
+	MuxConnection,
+	getOrCreateMuxConnection,
+	type MuxPlayerController,
 	type PlayerController,
 	type PlayerContext,
 } from './players';
 
 export default class RTSPtoWEBPlayer {
+	static readonly MuxConnection = MuxConnection;
+	static readonly getOrCreateMuxConnection = getOrCreateMuxConnection;
+
 	currentPlayerType: PlayerType = null;
 	user_state: UserState = {paused: false};
 	options: Required<RTSPtoWEBPlayerOptions> = {...defaultOptions};
@@ -99,6 +106,9 @@ export default class RTSPtoWEBPlayer {
 			if (source.indexOf('webrtc') !== -1) {
 				this.currentPlayerType = 'ws-rtc';
 				this.currentPlayer = initWebRtcPlayer(ctx, source, {user_state: this.user_state});
+			} else if (this.options.mux) {
+				this.currentPlayerType = 'ws-mux';
+				this.currentPlayer = initMsePlayerMux(ctx, source, this.options.mux);
 			} else {
 				this.currentPlayerType = 'ws';
 				this.currentPlayer = initMsePlayer(ctx, source);
@@ -121,7 +131,8 @@ export default class RTSPtoWEBPlayer {
 
 	addVideoListeners = (): void => {
 		this.video.addEventListener('error', (e: Event) => {
-			this.debugLogger('[ video listener ]', e);
+			const err = this.video.error;
+			this.debugLogger('[ video listener ]', e, err ? {code: err.code, message: err.message} : null);
 			this.destroy();
 		});
 
@@ -154,6 +165,11 @@ export default class RTSPtoWEBPlayer {
 		});
 	};
 
+	getMuxController = (): MuxPlayerController | null => {
+		if (this.currentPlayerType !== 'ws-mux') return null;
+		return this.currentPlayer as MuxPlayerController;
+	};
+
 	getImageBase64 = (): string => {
 		const canvas = document.createElement('canvas');
 		canvas.width = this.video.videoWidth;
@@ -166,7 +182,7 @@ export default class RTSPtoWEBPlayer {
 
 	showOverlay = (text = ''): void => {
 		if (text !== '') {
-			this.overlay.innerHTML = text;
+			this.overlay.textContent = text;
 			this.overlay.classList.remove('display-n');
 		}
 	};

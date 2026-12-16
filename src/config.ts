@@ -18,6 +18,7 @@ export const defaultOptions: Required<RTSPtoWEBPlayerOptions> = {
 		bundlePolicy: 'max-compat',
 	} as RTCConfiguration,
 	debug: false,
+	mux: null,
 	onResolutionChange: null,
 	latency: null,
 	onWsClose: null,

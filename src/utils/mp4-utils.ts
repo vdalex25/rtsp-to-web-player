@@ -276,3 +276,262 @@ function extractCodecsFromMoov(
 function toHex(v: number) {
 	return v.toString(16).padStart(2, '0');
 }
+
+export function listTopBoxes(buffer: ArrayBuffer): string[] {
+	const dv = new DataView(buffer);
+	const out: string[] = [];
+	let offset = 0;
+	while (offset + 8 <= dv.byteLength) {
+		const box = readBoxHeader(dv, offset);
+		if (!box) break;
+		out.push(`${box.type}(${box.size})`);
+		offset = box.end;
+	}
+	return out;
+}
+
+export function readTkhdDimensions(
+	buffer: ArrayBuffer,
+): {trackId: number; handler: string; width: number; height: number}[] {
+	const dv = new DataView(buffer);
+	const out: {trackId: number; handler: string; width: number; height: number}[] = [];
+
+	let moov: BoxInfo | null = null;
+	let offset = 0;
+	while (offset + 8 <= dv.byteLength) {
+		const box = readBoxHeader(dv, offset);
+		if (!box) break;
+		if (box.type === 'moov') {
+			moov = box;
+			break;
+		}
+		offset = box.end;
+	}
+	if (!moov) return out;
+
+	iterateBoxes(dv, moov.start + 8, moov.end, trak => {
+		if (trak.type !== 'trak') return;
+		let tkhd: BoxInfo | null = null;
+		let handler = '';
+		iterateChildBoxes(dv, trak, child => {
+			if (child.type === 'tkhd') tkhd = child;
+			if (child.type !== 'mdia') return;
+			iterateChildBoxes(dv, child, mdiaChild => {
+				if (mdiaChild.type === 'hdlr') {
+					handler = readType(dv, mdiaChild.start + 8 + 8);
+				}
+			});
+		});
+		if (!tkhd) return;
+		const tkhdBox = tkhd as BoxInfo;
+		const version = readUint8(dv, tkhdBox.start + 8);
+		// track_ID location: version(1) + flags(3) + creation_time + modification_time
+		// v0: 4 + 4 + 4 = offset 12; v1: 4 + 8 + 8 = offset 20 (from tkhd.start+8)
+		const trackIdOffset = tkhdBox.start + 8 + 4 + (version === 1 ? 16 : 8);
+		const trackId = readUint32(dv, trackIdOffset);
+		// width/height are always last 8 bytes of tkhd (16.16 fixed-point)
+		const widthFx = readUint32(dv, tkhdBox.end - 8);
+		const heightFx = readUint32(dv, tkhdBox.end - 4);
+		out.push({
+			trackId,
+			handler,
+			width: widthFx >>> 16,
+			height: heightFx >>> 16,
+		});
+	});
+	return out;
+}
+
+/**
+ * Some muxers emit fmp4 init with tkhd width/height = 0
+ * while the correct dimensions live in the video sample entry (avc1/hvc1/...).
+ * Chrome falls back to the sample entry; Firefox marks the track non-renderable
+ * and fails with MEDIA_ERR_SRC_NOT_SUPPORTED ("Failed to open media").
+ *
+ * This function returns a NEW ArrayBuffer with tkhd width/height patched from
+ * the video sample entry when they are zero. Returns the original buffer if no
+ * patch is needed.
+ */
+export function patchInitSegmentTkhd(buffer: ArrayBuffer): ArrayBuffer {
+	const dv = new DataView(buffer);
+
+	// Locate moov
+	let moov: BoxInfo | null = null;
+	let offset = 0;
+	while (offset + 8 <= dv.byteLength) {
+		const box = readBoxHeader(dv, offset);
+		if (!box) break;
+		if (box.type === 'moov') {
+			moov = box;
+			break;
+		}
+		offset = box.end;
+	}
+	if (!moov) return buffer;
+
+	type Fix = {widthOffset: number; heightOffset: number; width: number; height: number};
+	const fixes: Fix[] = [];
+
+	iterateBoxes(dv, moov.start + 8, moov.end, trak => {
+		if (trak.type !== 'trak') return;
+
+		let tkhd: BoxInfo | null = null;
+		let sampleEntry: BoxInfo | null = null;
+		let isVideo = false;
+
+		iterateChildBoxes(dv, trak, child => {
+			if (child.type === 'tkhd') tkhd = child;
+			if (child.type !== 'mdia') return;
+			iterateChildBoxes(dv, child, mdiaChild => {
+				if (mdiaChild.type === 'hdlr') {
+					const handlerType = readType(dv, mdiaChild.start + 8 + 8);
+					if (handlerType === 'vide') isVideo = true;
+				}
+				if (mdiaChild.type !== 'minf') return;
+				iterateChildBoxes(dv, mdiaChild, minfChild => {
+					if (minfChild.type !== 'stbl') return;
+					iterateChildBoxes(dv, minfChild, stblChild => {
+						if (stblChild.type !== 'stsd') return;
+						// stsd: version(1) flags(3) entry_count(4) entries...
+						const firstEntryOffset = stblChild.start + 8 + 8;
+						const entry = readBoxHeader(dv, firstEntryOffset);
+						if (entry) sampleEntry = entry;
+					});
+				});
+			});
+		});
+
+		if (!isVideo || !tkhd || !sampleEntry) return;
+
+		const tkhdBox = tkhd as BoxInfo;
+		const seBox = sampleEntry as BoxInfo;
+
+		const widthOffset = tkhdBox.end - 8;
+		const heightOffset = tkhdBox.end - 4;
+		const currentWidth = readUint32(dv, widthOffset);
+		const currentHeight = readUint32(dv, heightOffset);
+		if (currentWidth !== 0 || currentHeight !== 0) return;
+
+		// VisualSampleEntry layout:
+		//   SampleEntry: 6 bytes reserved + 2 bytes data_reference_index = 8 bytes (after box header)
+		//   pre_defined(2) + reserved(2) + pre_defined[3](12) = 16 bytes
+		//   width(2), height(2) at offset 8 + 16 = 24 from sample entry data start
+		const seWidth = readUint16(dv, seBox.start + 8 + 24);
+		const seHeight = readUint16(dv, seBox.start + 8 + 26);
+		if (seWidth === 0 || seHeight === 0) return;
+
+		fixes.push({widthOffset, heightOffset, width: seWidth, height: seHeight});
+	});
+
+	if (fixes.length === 0) return buffer;
+
+	// Clone buffer (do not mutate the original, may still be referenced)
+	const out = new Uint8Array(buffer.byteLength);
+	out.set(new Uint8Array(buffer));
+	const outDv = new DataView(out.buffer);
+	for (const fix of fixes) {
+		// Store as 16.16 fixed-point
+		outDv.setUint32(fix.widthOffset, fix.width << 16);
+		outDv.setUint32(fix.heightOffset, fix.height << 16);
+	}
+	return out.buffer;
+}
+
+export function inspectFtyp(buffer: ArrayBuffer): {majorBrand: string; minorVersion: number; compatibleBrands: string[]} | null {
+	const dv = new DataView(buffer);
+	const top = readBoxHeader(dv, 0);
+	if (!top || top.type !== 'ftyp') return null;
+	const start = top.start + 8;
+	if (start + 8 > top.end) return null;
+	const majorBrand = readType(dv, start);
+	const minorVersion = readUint32(dv, start + 4);
+	const compatibleBrands: string[] = [];
+	let off = start + 8;
+	while (off + 4 <= top.end) {
+		compatibleBrands.push(readType(dv, off));
+		off += 4;
+	}
+	return {majorBrand, minorVersion, compatibleBrands};
+}
+
+export function hasBoxInMoov(buffer: ArrayBuffer, type: string): boolean {
+	const dv = new DataView(buffer);
+	let offset = 0;
+	let moov: BoxInfo | null = null;
+	while (offset + 8 <= dv.byteLength) {
+		const box = readBoxHeader(dv, offset);
+		if (!box) break;
+		if (box.type === 'moov') {
+			moov = box;
+			break;
+		}
+		offset = box.end;
+	}
+	if (!moov) return false;
+	let found = false;
+	iterateBoxes(dv, moov.start + 8, moov.end, box => {
+		if (box.type === type) found = true;
+	});
+	return found;
+}
+
+export function toHexDump(buffer: ArrayBuffer, maxBytes = 256): string {
+	const b = new Uint8Array(buffer, 0, Math.min(buffer.byteLength, maxBytes));
+	const hex: string[] = [];
+	for (let i = 0; i < b.length; i++) hex.push(b[i].toString(16).padStart(2, '0'));
+	return hex.join(' ');
+}
+
+export function listTracks(
+	buffer: ArrayBuffer,
+): {handler: string; sampleEntry: string}[] {
+	const dv = new DataView(buffer);
+	const tracks: {handler: string; sampleEntry: string}[] = [];
+
+	// Find moov (top-level or after ftyp)
+	let moov: BoxInfo | null = null;
+	let offset = 0;
+	while (offset + 8 <= dv.byteLength) {
+		const box = readBoxHeader(dv, offset);
+		if (!box) break;
+		if (box.type === 'moov') {
+			moov = box;
+			break;
+		}
+		offset = box.end;
+	}
+	if (!moov) return tracks;
+
+	iterateBoxes(dv, moov.start + 8, moov.end, trak => {
+		if (trak.type !== 'trak') return;
+		let handler = '';
+		let sampleEntry = '';
+		iterateChildBoxes(dv, trak, mdia => {
+			if (mdia.type !== 'mdia') return;
+			iterateChildBoxes(dv, mdia, mdiaChild => {
+				if (mdiaChild.type === 'hdlr') {
+					handler = readType(dv, mdiaChild.start + 8 + 8);
+				}
+				if (mdiaChild.type !== 'minf') return;
+				iterateChildBoxes(dv, mdiaChild, minfChild => {
+					if (minfChild.type !== 'stbl') return;
+					iterateChildBoxes(dv, minfChild, stblChild => {
+						if (stblChild.type !== 'stsd') return;
+						const stsdStart = stblChild.start + 8;
+						const entryCount = readUint32(dv, stsdStart + 4);
+						let cursor = stsdStart + 8;
+						for (let i = 0; i < entryCount; i++) {
+							const entry = readBoxHeader(dv, cursor);
+							if (!entry) break;
+							if (!sampleEntry) sampleEntry = entry.type;
+							cursor = entry.end;
+						}
+					});
+				});
+			});
+		});
+		if (handler || sampleEntry) tracks.push({handler, sampleEntry});
+	});
+
+	return tracks;
+}

@@ -15,8 +15,7 @@
     <div class="row">
         <div class="col-12">
             <div class="input-group mb-3">
-                <input type="text" class="form-control" placeholder="url link" id="link"
-                       value=""/>
+                <input type="text" class="form-control" placeholder="ws://localhost:8083/stream/{uuid}/channel/0/mse?uuid={uuid}&channel=0" id="link"/>
                 <button class="btn btn-outline-secondary" type="button" onclick="play()">PLAY</button>
             </div>
             <h6 class="text-center mb-3"><small><a href="#" id="outerLink"></a></small></h6>
@@ -32,6 +31,7 @@
     const options = {
         parentElement: document.getElementById('player'),
         debug: true,
+        playback: 'shaka',
         onWsClose: (code,reason)=>{
             console.log(code,reason);
         },

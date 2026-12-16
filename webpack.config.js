@@ -1,36 +1,29 @@
 const path = require("path");
 
 module.exports = {
-  mode: "development", //production,development
+  mode: "development",
   watch: false,
   target: "web",
   entry: {
-    RTSPtoWEBPlayer: "./src/rtsp-to-web-player.js",
+    RTSPtoWEBPlayer: "./src/rtsp-to-web-player.ts",
   },
   output: {
-    path: __dirname + "/dist",
+    path: path.join(__dirname, "dist"),
     filename: "[name].js",
     library: "[name]",
     libraryExport: "default",
     globalObject: "this",
   },
+  resolve: {
+    extensions: [".ts", ".js"],
+  },
   module: {
     rules: [
       {
-        test: /\.js$/,
-        loader: "babel-loader",
+        test: /\.ts$/,
+        loader: "ts-loader",
         options: {
-          presets: [
-            [
-              "@babel/preset-env",
-              {
-                targets: {
-                  safari: "11",
-                },
-              },
-            ],
-          ],
-          plugins: ["@babel/plugin-proposal-class-properties"],
+          configFile: path.join(__dirname, "tsconfig.webpack.json"),
         },
       },
       {
@@ -45,5 +38,8 @@ module.exports = {
     },
     compress: true,
     port: 9000,
+  },
+  performance: {
+    hints: false,
   },
 };

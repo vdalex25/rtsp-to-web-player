@@ -10,68 +10,175 @@
     <script src="RTSPtoWEBPlayer.js"></script>
 </head>
 <body>
-<div class="container">
+<div class="container-fluid">
     <h2 class="text-center mt-3">RTSPtoWEBPlayer Example</h2>
-    <div class="row">
-        <div class="col-12">
+
+    <ul class="nav nav-tabs mt-3" id="mode-tabs" role="tablist">
+        <li class="nav-item"><button class="nav-link active" data-bs-toggle="tab" data-bs-target="#tab-single" type="button">Single-socket per player</button></li>
+        <li class="nav-item"><button class="nav-link" data-bs-toggle="tab" data-bs-target="#tab-mux" type="button">Multiplexed (one socket for all)</button></li>
+    </ul>
+
+    <div class="tab-content pt-3">
+        <div class="tab-pane fade show active" id="tab-single" role="tabpanel">
             <div class="input-group mb-3">
-                <input type="text" class="form-control" placeholder="url link" id="link"
-                       value=""/>
+                <input type="text" class="form-control" placeholder="ws://localhost:8083/stream/{uuid}/channel/0/mse?uuid={uuid}&channel=0" id="link"/>
                 <button class="btn btn-outline-secondary" type="button" onclick="play()">PLAY</button>
                 <button class="btn btn-outline-secondary" type="button" onclick="stop()">STOP</button>
             </div>
-            <h6 class="text-center mb-3"><small><a href="#" id="outerLink"></a></small></h6>
+            <div class="row">
+                <div class="col-12"><div id="player"></div></div>
+            </div>
         </div>
-        <div class="col-12">
-            <div id="player"></div>
+
+        <div class="tab-pane fade" id="tab-mux" role="tabpanel">
+            <div class="row g-2 mb-2">
+                <div class="col-12">
+                    <label class="form-label small text-muted">Mux WS URL (/v1/streams/ws?token=...)</label>
+                    <input type="text" class="form-control" id="mux-url"
+                           placeholder="wss://example.com/v1/streams/ws?token={token}">
+                </div>
+            </div>
+            <div class="row g-2 mb-2">
+                <div class="col-12">
+                    <label class="form-label small text-muted">
+                        Subscriptions — one per line: <code>streamUUID,channelUUID</code>. Number of lines = number of players.
+                    </label>
+                    <textarea class="form-control font-monospace" id="mux-pairs" rows="6" spellcheck="false"
+                              placeholder="{streamUUID},{channelUUID}"></textarea>
+                </div>
+            </div>
+            <div class="row g-2 align-items-end mb-3">
+                <div class="col-auto">
+                    <label class="form-label small text-muted">GOP</label>
+                    <input type="number" class="form-control" id="mux-gop" min="1" max="30" value="1" style="width:80px">
+                </div>
+                <div class="col-auto">
+                    <label class="form-label small text-muted">Columns</label>
+                    <input type="number" class="form-control" id="mux-cols" min="1" max="12" value="4" style="width:80px">
+                </div>
+                <div class="col-auto">
+                    <button class="btn btn-primary" type="button" onclick="playMux()">PLAY MUX</button>
+                    <button class="btn btn-outline-danger" type="button" onclick="stopMux()">STOP MUX</button>
+                </div>
+                <div class="col-auto text-muted small">
+                    sockets: <b id="mux-sockets">0</b> · players: <b id="mux-count-out">0</b>
+                </div>
+            </div>
+            <div class="row" id="mux-grid"></div>
         </div>
-        <div id="control"></div>
     </div>
 </div>
-</body>
-<script>
 
+<script>
+    // ---------- Tab 1: legacy per-player socket ------------------------------
     const options = {
-        parentElement: document.getElementById('player'),
+        parentElement: document.getElementById(`player`),
         autoplay: true,
+        playback: 'shaka',
+        muted: true,
         debug: true,
-        onWsClose: (code,reason)=>{
-            console.log(code,reason);
-        },
-        getPresets: (video, audio) => {
-            document.getElementById("control").innerHTML = '';
-            for (let i = 0; i < video.length; i++) {
-                const button = document.createElement('button');
-                button.onclick = () => player.switchStream(i);
-                button.innerHTML = video[i].idx;
-                document.getElementById("control").append(button);
-            }
-        }
+        onWsClose: (code, reason) => console.log(code, reason),
+    };
+     const  player = new RTSPtoWEBPlayer(options);
+    // const players=[];
+    // for (let i=0; i<12; i++) players.push(new RTSPtoWEBPlayer({...options, parentElement: document.getElementById(`player${i}`)}));
+    const play = () => {
+        const link = document.getElementById("link").value.trim();
+        if (!link) return;
+        player.load(link);
+        //for (const p of players) p.load(link);
+    };
+    const stop = () => {
+         player.destroy();
+        //for (const p of players) p.destroy();
     };
 
-    const player = new RTSPtoWEBPlayer(options);
-    const play = () => {
-        const link = document.getElementById("link").value;
-        const url = new URL(window.location.href);
-        if (link !== '') {
-            player.load(link);
-            outerLink.innerHTML = `${url.origin + url.pathname + url.search}#${link}`;
-            outerLink.setAttribute('href', `${url.origin + url.pathname + url.search}#${link}`)
-        }
+    // ---------- Tab 2: multiplexed single-socket ----------------------------
+    let muxPlayers = [];
+
+    function updateMuxSockets() {
+        // Read the players' own connections: getOrCreateMuxConnection() would open a new socket.
+        const connections = muxPlayers.map(p => p.getMuxController()?.connection).filter(c => c?.isOpen());
+        document.getElementById("mux-sockets").textContent = new Set(connections).size;
     }
-    const stop = () => {
-        player.destroy();
+
+    function parseMuxPairs(raw) {
+        // one subscription per non-empty line. Separators: comma, semicolon, whitespace, tab.
+        const out = [];
+        for (const line of raw.split(/\r?\n/)) {
+            const trimmed = line.trim();
+            if (!trimmed || trimmed.startsWith("#")) continue;
+            const parts = trimmed.split(/[\s,;]+/).filter(Boolean);
+            if (parts.length < 2) continue;
+            out.push({stream: parts[0], channel: parts[1]});
+        }
+        return out;
+    }
+
+    function playMux() {
+        stopMux();
+        const url = document.getElementById("mux-url").value.trim();
+        const pairs = parseMuxPairs(document.getElementById("mux-pairs").value);
+        const gop = Math.max(1, parseInt(document.getElementById("mux-gop").value, 10) || 1);
+        const cols = Math.max(1, Math.min(12, parseInt(document.getElementById("mux-cols").value, 10) || 4));
+
+        if (!url) {
+            alert("Enter the mux WS URL.");
+            return;
+        }
+        if (pairs.length === 0) {
+            alert("Enter at least one 'streamUUID,channelUUID' line.");
+            return;
+        }
+
+        const colClass = `col-${Math.max(1, Math.floor(12 / cols))}`;
+        const grid = document.getElementById("mux-grid");
+        grid.innerHTML = "";
+        pairs.forEach((pair, i) => {
+            const col = document.createElement("div");
+            col.className = colClass;
+            const holder = document.createElement("div");
+            holder.id = `mux-player-${i}`;
+            const caption = document.createElement("div");
+            caption.className = "small text-muted text-truncate";
+            caption.title = `${pair.stream} / ${pair.channel}`;
+            caption.textContent = `#${i + 1}: ${pair.stream.slice(0, 8)}… / ${pair.channel.slice(0, 8)}…`;
+            col.appendChild(caption);
+            col.appendChild(holder);
+            grid.appendChild(col);
+
+            const p = new RTSPtoWEBPlayer({
+                parentElement: holder,
+                autoplay: true,
+                muted: true,
+                debug: false,
+                mux: {stream: pair.stream, channel: pair.channel, gop},
+            });
+            p.load(url);
+            muxPlayers.push(p);
+        });
+        document.getElementById("mux-count-out").textContent = pairs.length;
+        setTimeout(updateMuxSockets, 500);
+    }
+
+    function stopMux() {
+        for (const p of muxPlayers) p.destroy();
+        muxPlayers = [];
+        document.getElementById("mux-grid").innerHTML = "";
+        document.getElementById("mux-count-out").textContent = 0;
+        setTimeout(updateMuxSockets, 100);
     }
 
     if (window.location.hash) {
         try {
-            const href = new URL(window.location.hash.substr(1));
+            new URL(window.location.hash.substr(1));
             document.getElementById("link").value = window.location.hash.substr(1);
             play();
-        } catch (e) {
-            console.log(e);
-        }
-
+        } catch (e) { console.log(e); }
     }
 </script>
+<script src="https://cdn.jsdelivr.net/npm/bootstrap@5.1.3/dist/js/bootstrap.bundle.min.js"
+        integrity="sha384-ka7Sk0Gln4gmtz2MlQnikT1wXgYsOg+OMhuP+IlRH9sENBO0LRn5q+8nbTov4+1p"
+        crossorigin="anonymous"></script>
+</body>
 </html>

@@ -182,46 +182,7 @@ function extractCodecsFromMoov(
 								} else if (stype === 'hvc1' || stype === 'hev1') {
 									const hvcC = findChildBoxInSampleEntry(dv, entry, 'hvcC', true);
 									if (hvcC) {
-										const base = hvcC.start + 8;
-										// general_profile_space(2b) + tier_flag(1b) + general_profile_idc(5b)
-										const psti = readUint8(dv, base + 1);
-										const general_profile_idc = psti & 0x1f;
-										const tierFlag = (psti & 0x20) >>> 5; // 0: L, 1: H
-										const general_profile_compatibility_flags =
-											(readUint32(dv, base + 4) >>> 0) * 0x100 + (readUint8(dv, base + 8) >>> 0);
-										// constraint_indicator_flags: 48 бит по байтам 9..14 (смещение от base)
-										const c0 = readUint8(dv, base + 9);
-										const c1 = readUint8(dv, base + 10);
-										const c2 = readUint8(dv, base + 11);
-										const c3 = readUint8(dv, base + 12);
-										const c4 = readUint8(dv, base + 13);
-										const c5 = readUint8(dv, base + 14);
-										const general_level_idc = readUint8(dv, base + 12); // как и было
-
-										const brand = stype; // hev1/hvc1
-
-										// Формируем совместимость (compat) как 32+8 битов флагов (итого 40 бит),
-										// в hex без разделителей, как в распространённой практике:
-										// profile-compat(5 bytes hex) + constraint(6 bytes hex, с усечением нулей справа)
-										const compatHex =
-											toHex((general_profile_compatibility_flags >>> 32) & 0xff) +
-											toHex((general_profile_compatibility_flags >>> 24) & 0xff) +
-											toHex((general_profile_compatibility_flags >>> 16) & 0xff) +
-											toHex((general_profile_compatibility_flags >>> 8) & 0xff) +
-											toHex(general_profile_compatibility_flags & 0xff);
-
-										// constraint hex (48 бит)
-										let constraintHex =
-											toHex(c0) + toHex(c1) + toHex(c2) + toHex(c3) + toHex(c4) + toHex(c5);
-										// Опционально убрать хвостовые "00" по спецификации
-										constraintHex = constraintHex.replace(/(00)+$/i, '');
-
-										const tierStr = tierFlag ? 'H' : 'L';
-										// Пример: hev1.1.6.L120.B0C0? (compat/constraint в hex)
-										// Принятая форма: brand.1.<profile>.L|H<level>.<compat>.<constraint>
-										videoCodec = constraintHex
-											? `${brand}.1.${general_profile_idc}.${tierStr}${general_level_idc}.${compatHex}.${constraintHex}`
-											: `${brand}.1.${general_profile_idc}.${tierStr}${general_level_idc}.${compatHex}`;
+										videoCodec = `${stype}.${readHevcCodecParams(dv, hvcC.start + 8)}`;
 									} else {
 										videoCodec = stype;
 									}
@@ -271,6 +232,40 @@ function extractCodecsFromMoov(
 	});
 
 	return {videoCodec, audioCodec};
+}
+
+/**
+ * Codec parameters from HEVCDecoderConfigurationRecord (ISO/IEC 14496-15, E.3):
+ * <profile>.<compatibility>.<tier><level>[.<constraint byte>...], e.g. 1.6.L93.B0.
+ * Browsers reject strings that deviate from this format.
+ */
+function readHevcCodecParams(dv: DataView, base: number): string {
+	// version(8) | profile_space(2) tier_flag(1) profile_idc(5) | compatibility(32)
+	// | constraints(48) | level_idc(8)
+	const profile = readUint8(dv, base + 1);
+	const space = ['', 'A', 'B', 'C'][profile >> 6];
+	const tier = profile & 0x20 ? 'H' : 'L';
+
+	// Compatibility flags are written in reverse bit order.
+	let flags = readUint32(dv, base + 2);
+	let compatibility = 0;
+	for (let i = 0; i < 32; i++) {
+		compatibility = (compatibility << 1) | (flags & 1);
+		flags >>>= 1;
+	}
+
+	const constraints: string[] = [];
+	for (let i = 0; i < 6; i++) constraints.push(readUint8(dv, base + 6 + i).toString(16));
+	while (constraints.length > 0 && constraints[constraints.length - 1] === '0') constraints.pop();
+
+	return [
+		`${space}${profile & 0x1f}`,
+		(compatibility >>> 0).toString(16),
+		`${tier}${readUint8(dv, base + 12)}`,
+		...constraints,
+	]
+		.join('.')
+		.toUpperCase();
 }
 
 function toHex(v: number) {

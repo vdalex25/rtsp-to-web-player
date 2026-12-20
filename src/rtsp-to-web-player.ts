@@ -50,6 +50,7 @@ export default class RTSPtoWEBPlayer {
 			showOverlay: this.showOverlay,
 			hideOverlay: this.hideOverlay,
 			debugLogger: this.debugLogger,
+			isPaused: () => this.paused,
 			onDestroy: () => this.destroy(),
 		};
 	}
@@ -84,6 +85,7 @@ export default class RTSPtoWEBPlayer {
 		this.hideOverlay();
 		this.options.source = source;
 		this.destroy();
+		this.paused = false;
 
 		const sourceType = new URL(source);
 		const ctx = this.getContext();
@@ -170,11 +172,58 @@ export default class RTSPtoWEBPlayer {
 		return this.currentPlayer as MuxPlayerController;
 	};
 
+	/** Pauses playback, also when video is shown on a canvas. */
+	pause = (): void => {
+		const canvasPlayback = this.currentPlayer?.getCanvasPlayback?.();
+		if (canvasPlayback) canvasPlayback.setPaused(true);
+		else this.video.pause();
+		this.paused = true;
+	};
+
+	/** Resumes playback. A live stream on a canvas continues from the newest keyframe. */
+	play = async (): Promise<void> => {
+		const canvasPlayback = this.currentPlayer?.getCanvasPlayback?.();
+		this.paused = false;
+		if (canvasPlayback) canvasPlayback.setPaused(false);
+		else await this.video.play();
+	};
+
+	/** True while the player, with a canvas if there is one, fills the screen. */
+	get isFullscreen(): boolean {
+		const doc = document as Document & {webkitFullscreenElement?: Element | null};
+		return (document.fullscreenElement ?? doc.webkitFullscreenElement) === this.player;
+	}
+
+	/** Shows the player on the whole screen. Must be called from a user action, such as a click. */
+	enterFullscreen = async (): Promise<void> => {
+		if (this.isFullscreen) return;
+		const player = this.player as HTMLDivElement & {webkitRequestFullscreen?: () => void};
+		if (player.requestFullscreen) return player.requestFullscreen();
+		if (player.webkitRequestFullscreen) return player.webkitRequestFullscreen();
+		// iPhone: only a video element can go full screen, so the canvas cannot.
+		const video = this.video as HTMLVideoElement & {webkitEnterFullscreen?: () => void};
+		if (!this.currentPlayer?.getCanvasPlayback?.() && video.webkitEnterFullscreen) {
+			return video.webkitEnterFullscreen();
+		}
+		throw new Error('Fullscreen is not supported');
+	};
+
+	exitFullscreen = async (): Promise<void> => {
+		if (!this.isFullscreen) return;
+		const doc = document as Document & {webkitExitFullscreen?: () => void};
+		if (document.exitFullscreen) return document.exitFullscreen();
+		doc.webkitExitFullscreen?.();
+	};
+
+	toggleFullscreen = (): Promise<void> =>
+		this.isFullscreen ? this.exitFullscreen() : this.enterFullscreen();
+
 	getImageBase64 = (): string => {
+		const source = this.currentPlayer?.getCanvasPlayback?.()?.capture();
 		const canvas = document.createElement('canvas');
-		canvas.width = this.video.videoWidth;
-		canvas.height = this.video.videoHeight;
-		canvas.getContext('2d')!.drawImage(this.video, 0, 0, canvas.width, canvas.height);
+		canvas.width = source?.width ?? this.video.videoWidth;
+		canvas.height = source?.height ?? this.video.videoHeight;
+		canvas.getContext('2d')!.drawImage(source ?? this.video, 0, 0, canvas.width, canvas.height);
 		const dataURL = canvas.toDataURL();
 		canvas.remove();
 		return dataURL;

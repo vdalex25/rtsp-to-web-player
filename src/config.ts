@@ -19,6 +19,8 @@ export const defaultOptions: Required<RTSPtoWEBPlayerOptions> = {
 	} as RTCConfiguration,
 	debug: false,
 	mux: null,
+	softwareDecoder: true,
+	decoderPath: null,
 	onResolutionChange: null,
 	latency: null,
 	onWsClose: null,

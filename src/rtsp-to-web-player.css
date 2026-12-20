@@ -8,9 +8,29 @@
 	aspect-ratio: 16/9;
 }
 
+.RTSPtoWEBPlayer:fullscreen {
+	aspect-ratio: auto;
+	background: black;
+}
+
+.RTSPtoWEBPlayer:-webkit-full-screen {
+	aspect-ratio: auto;
+	background: black;
+}
+
 .RTSPtoWEBPlayer video {
 	width: 100%;
 	height: 100%;
+	background: black;
+}
+
+.RTSPtoWEBPlayer .RTSPtoWEBPlayer-canvas {
+	position: absolute;
+	top: 0;
+	left: 0;
+	width: 100%;
+	height: 100%;
+	object-fit: contain;
 	background: black;
 }
 

@@ -42,6 +42,13 @@ export interface RTSPtoWEBPlayerOptions {
    * every RTSPtoWEBPlayer instance built with the same source URL.
    */
   mux?: MuxSubscriptionOptions | null;
+  /**
+   * Decode H.265 and AV1 from WebSocket in WASM and show them on a canvas.
+   * true: only when the browser cannot play the codec; 'force': always, for testing.
+   */
+  softwareDecoder?: boolean | 'force';
+  /** URL of the directory with RTSPtoWEBPlayer.decoder.js and *.wasm. Default: next to the player. */
+  decoderPath?: string | null;
   onResolutionChange?: ((width: number, height: number) => void) | null;
   latency?: ((bufferedLength: number, bufferedEnd: number, currentTime: number) => void) | null;
   onWsClose?: ((code: number, reason: string) => void) | null;

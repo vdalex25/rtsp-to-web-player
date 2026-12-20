@@ -1,5 +1,10 @@
 import type {PlayerContext, PlayerController} from './types';
 import {patchInitSegmentTkhd, probeMp4} from '../utils/mp4-utils';
+import {
+	canDecodeInSoftware,
+	createCanvasPlayback,
+	type CanvasPlayback,
+} from '../decoder/canvas-playback';
 
 export interface MuxSubscriptionOptions {
 	stream: string;
@@ -295,6 +300,8 @@ const QUEUE_AFTER_DROP = 30;
 interface QueuedSegment {
 	bytes: ArrayBuffer;
 	isInit: boolean;
+	/** Init segments: codecs found in the segment itself. */
+	codecs?: string;
 }
 
 export function initMsePlayerMux(
@@ -309,9 +316,15 @@ export function initMsePlayerMux(
 	const id = mux.id ?? conn.nextId();
 	let MSE: MediaSource | null = getMediaSource(video);
 	let sb: SourceBuffer | null = null;
+	/** Type the SourceBuffer currently expects. */
+	let sbMime = '';
 	const queue: QueuedSegment[] = [];
 	const isLive = !mux.mode;
 	let stopped = false;
+	let canvasPlayback: CanvasPlayback | null = null;
+	/** Codecs from the server that MSE rejects; settled when the init segment arrives. */
+	let rejectedCodecs: string | null = null;
+	let undecodable = false;
 	let objectUrl: string | null = URL.createObjectURL(MSE);
 	video.src = objectUrl;
 
@@ -347,6 +360,7 @@ export function initMsePlayerMux(
 		if (!sb || sb.updating || queue.length === 0) return;
 		if (trim()) return;
 		const segment = queue.shift()!;
+		changeTypeFor(segment);
 		try {
 			sb.appendBuffer(segment.bytes);
 		} catch (e) {
@@ -358,6 +372,19 @@ export function initMsePlayerMux(
 			} else {
 				debugLogger('[mux] appendBuffer error', e);
 			}
+		}
+	}
+
+	/** An init segment with another codec, e.g. after a switch from the canvas. */
+	function changeTypeFor(segment: QueuedSegment): void {
+		if (!sb || !segment.isInit || !segment.codecs) return;
+		const mime = `video/mp4; codecs="${segment.codecs}"`;
+		if (mime === sbMime || !sb.changeType || !isMseTypeSupported(mime)) return;
+		try {
+			sb.changeType(mime);
+			sbMime = mime;
+		} catch (e) {
+			debugLogger('[mux] changeType error', e);
 		}
 	}
 
@@ -388,44 +415,125 @@ export function initMsePlayerMux(
 		);
 	}
 
+	function openSourceBuffer(mime: string): void {
+		const attach = () => {
+			if (!MSE || sb) return;
+			try {
+				sb = MSE.addSourceBuffer(mime);
+				sbMime = mime;
+				sb.mode = 'segments';
+				try {
+					MSE.duration = Infinity;
+				} catch (_) {
+					/* MSE may reject on some browsers */
+				}
+				sb.addEventListener('updateend', () => {
+					if (stopped) return;
+					syncPlayhead();
+					reportLatency();
+					flush();
+				});
+				flush();
+			} catch (e) {
+				debugLogger('[mux] addSourceBuffer error', e);
+			}
+		};
+		if (!MSE) return;
+		if (MSE.readyState === 'open') attach();
+		else MSE.addEventListener('sourceopen', attach, {once: true});
+	}
+
+	function startCanvasPlayback(): boolean {
+		try {
+			canvasPlayback = createCanvasPlayback(ctx, {
+				isLive,
+				onError: message => {
+					canvasPlayback = null;
+					stopDecoding(`Failed to decode video: ${message}`);
+				},
+				// A paused recording keeps arriving: let the server wait.
+				onQueueFull: full => conn.send({scope: 'session', command: full ? 'pause' : 'resume', id}),
+			});
+			return true;
+		} catch (e) {
+			debugLogger('[mux] software decoder is not available', e);
+			return false;
+		}
+	}
+
+	/** MSE rejected the codecs from the server: decide by the init segment itself. */
+	function resolveRejectedCodecs(): void {
+		let initIndex = -1;
+		queue.forEach((segment, i) => {
+			if (segment.isInit) initIndex = i;
+		});
+		if (rejectedCodecs === null || initIndex < 0) return;
+		const codecs = queue[initIndex].codecs || rejectedCodecs;
+		rejectedCodecs = null;
+		const mime = `video/mp4; codecs="${codecs}"`;
+		const supported = isMseTypeSupported(mime);
+		const canDecode = !!options.softwareDecoder && canDecodeInSoftware(codecs);
+		if (canDecode && (!supported || options.softwareDecoder === 'force') && startCanvasPlayback()) {
+			// Media before the init segment belongs to the previous codec.
+			const segments = queue.splice(initIndex);
+			if (!sb) queue.length = 0;
+			for (const {bytes} of segments) canvasPlayback!.push(bytes);
+			return;
+		}
+		if (supported) {
+			openSourceBuffer(mime);
+			return;
+		}
+		stopDecoding(`Your browser does not support this codec: ${codecs}. Please use a modern browser.`);
+	}
+
+	/** The stream cannot be shown: free the server and the queue. */
+	function stopDecoding(message: string): void {
+		undecodable = true;
+		queue.length = 0;
+		conn.send({scope: 'session', command: 'stop', id});
+		ctx.showOverlay(message);
+	}
+
 	const subscriber: MuxSubscriber = {
 		onInit(codecs: string) {
 			if (stopped) return;
 			const mime = `video/mp4; codecs="${codecs}"`;
-			if (!isMseTypeSupported(mime)) {
-				debugLogger('[mux] unsupported codec', mime);
-				ctx.showOverlay('unsupported codec');
+			const canDecode = !!options.softwareDecoder && canDecodeInSoftware(codecs);
+			const force = canDecode && options.softwareDecoder === 'force';
+			if (isMseTypeSupported(mime) && !force) {
+				if (canvasPlayback) {
+					// Switched to a codec the browser plays itself.
+					debugLogger('[mux] codec changed to', codecs, 'leaving the software decoder');
+					canvasPlayback.destroy();
+					canvasPlayback = null;
+				}
+				openSourceBuffer(mime);
 				return;
 			}
-			if (!MSE) return;
-			const attach = () => {
-				if (!MSE || sb) return;
-				try {
-					sb = MSE.addSourceBuffer(mime);
-					sb.mode = 'segments';
-					try {
-						MSE.duration = Infinity;
-					} catch (_) {
-						/* MSE may reject on some browsers */
-					}
-					sb.addEventListener('updateend', () => {
-						if (stopped) return;
-						syncPlayhead();
-						reportLatency();
-						flush();
-					});
-					flush();
-				} catch (e) {
-					debugLogger('[mux] addSourceBuffer error', e);
-				}
-			};
-			if (MSE.readyState === 'open') attach();
-			else MSE.addEventListener('sourceopen', attach, {once: true});
+			// The decoder in the worker follows codec changes by itself.
+			if (canvasPlayback && canDecode) return;
+			canvasPlayback?.destroy();
+			canvasPlayback = null;
+			debugLogger('[mux] codec not played natively', mime);
+			// Settled when the init segment arrives.
+			rejectedCodecs = codecs;
+			resolveRejectedCodecs();
 		},
 		onSegment(bytes: ArrayBuffer) {
-			if (stopped) return;
-			const isInit = probeMp4(bytes).kind === 'init';
-			queue.push({bytes: isInit ? patchInitSegmentTkhd(bytes) : bytes, isInit});
+			if (stopped || undecodable) return;
+			if (canvasPlayback) {
+				canvasPlayback.push(bytes);
+				return;
+			}
+			const probe = probeMp4(bytes);
+			const isInit = probe.kind === 'init';
+			queue.push({
+				bytes: isInit ? patchInitSegmentTkhd(bytes) : bytes,
+				isInit,
+				codecs: probe.kind === 'init' ? probe.codecs : undefined,
+			});
+			if (isInit) resolveRejectedCodecs();
 			flush();
 		},
 		onStopped() {
@@ -468,6 +576,8 @@ export function initMsePlayerMux(
 			/* ignore */
 		}
 		conn.unsubscribe(id);
+		canvasPlayback?.destroy();
+		canvasPlayback = null;
 		if (sb && MSE && MSE.readyState === 'open') {
 			try {
 				MSE.removeSourceBuffer(sb);
@@ -494,6 +604,7 @@ export function initMsePlayerMux(
 	return {
 		id,
 		connection: conn,
+		getCanvasPlayback: () => canvasPlayback,
 		destroy,
 		pauseTile() {
 			conn.send({scope: 'session', command: 'pause', id});

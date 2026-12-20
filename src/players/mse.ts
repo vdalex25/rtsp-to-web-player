@@ -1,6 +1,8 @@
 import type { PlayerContext, PlayerController } from './types';
 import {probeMp4, listTopBoxes, listTracks, inspectFtyp, hasBoxInMoov, toHexDump, patchInitSegmentTkhd, readTkhdDimensions} from '../utils/mp4-utils';
 
+import {canDecodeInSoftware, createCanvasPlayback, type CanvasPlayback} from '../decoder/canvas-playback';
+
 type DocumentHiddenKey = 'hidden' | 'msHidden' | 'webkitHidden';
 
 function getDocumentHidden(): DocumentHiddenKey {
@@ -59,6 +61,7 @@ export function initMsePlayer(ctx: PlayerContext, source: string): PlayerControl
   let webSocket: WebSocket | null = null;
   const appendQueue: Packet[] = [];
   let queuedBytes = 0;
+  let canvasPlayback: CanvasPlayback | null = null;
 
   const objectUrl = URL.createObjectURL(MSE);
   video.src = objectUrl;
@@ -162,6 +165,29 @@ export function initMsePlayer(ctx: PlayerContext, source: string): PlayerControl
     }
   }
 
+  /** The codec must, or is asked to, be decoded in software. */
+  function needsCanvas(codec: string | null | undefined): boolean {
+    if (!options.softwareDecoder || !canDecodeInSoftware(codec)) return false;
+    return options.softwareDecoder === 'force' || !isMseTypeSupported(`video/mp4; codecs="${codec}"`);
+  }
+
+  /** Returns false if the canvas cannot be used. */
+  function startCanvasPlayback(): boolean {
+    try {
+      canvasPlayback = createCanvasPlayback(ctx, {
+        isLive: true,
+        onError: (message) => {
+          canvasPlayback = null;
+          failPlayback(`Failed to decode video: ${message}`);
+        },
+      });
+      return true;
+    } catch (e) {
+      debugLogger('MSE: software decoder is not available', e);
+      return false;
+    }
+  }
+
   function openSourceBuffer(mimeCodec: string): boolean {
     try {
       MSESourceBuffer = MSE!.addSourceBuffer(mimeCodec);
@@ -212,6 +238,23 @@ export function initMsePlayer(ctx: PlayerContext, source: string): PlayerControl
       }
     };
     webSocket.onmessage = ({ data }: MessageEvent) => {
+				if (canvasPlayback) {
+					if (!(data instanceof ArrayBuffer)) return;
+					const probe = probeMp4(data);
+					const native =
+						probe.kind === 'init' &&
+						!!probe.codecs &&
+						!needsCanvas(probe.codecs) &&
+						isMseTypeSupported(`video/mp4; codecs="${probe.codecs}"`);
+					if (!native) {
+						canvasPlayback.push(data);
+						return;
+					}
+					// The stream switched to a codec the browser plays itself.
+					debugLogger('MSE: codec changed to', probe.codecs, 'leaving the software decoder');
+					canvasPlayback.destroy();
+					canvasPlayback = null;
+				}
 				if (data instanceof ArrayBuffer) {
 					const probeResult = probeMp4(data);
 					switch (probeResult.kind) {
@@ -234,7 +277,15 @@ export function initMsePlayer(ctx: PlayerContext, source: string): PlayerControl
 							});
               if (MSE) {
                 const mimeCodec = `video/mp4; codecs="${codec}"`;
-                if (!codec || !isMseTypeSupported(mimeCodec)) {
+                const supported = !!codec && isMseTypeSupported(mimeCodec);
+                if (needsCanvas(codec)) {
+                  debugLogger('MSE: decoding in software', mimeCodec);
+                  if (startCanvasPlayback()) {
+                    canvasPlayback!.push(data);
+                    return;
+                  }
+                }
+                if (!supported) {
                   debugLogger('MSE: unsupported codec', mimeCodec);
                   failPlayback(
                     `Your browser does not support this codec: ${codec ?? 'unknown'}. Please use a modern browser.`
@@ -277,7 +328,10 @@ export function initMsePlayer(ctx: PlayerContext, source: string): PlayerControl
   video.addEventListener('timeupdate', processQueue);
 
   return {
+    getCanvasPlayback: () => canvasPlayback,
     destroy() {
+      canvasPlayback?.destroy();
+      canvasPlayback = null;
       video.removeEventListener('timeupdate', processQueue);
       if (webSocket) {
         webSocket.onerror = null;

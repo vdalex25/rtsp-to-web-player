@@ -37,8 +37,10 @@
     "@babel/eslint-parser": "^7.23.10",
     "@ffmpeg/ffmpeg": "^0.12.15",
     "@ffmpeg/util": "^0.12.2",
+    "@hevcjs/core": "1.9.3",
     "ajv": "^8.12.0",
     "hls.js": "^1.6.16",
+    "ogv": "1.8.9",
     "shaka-player": "^5.3.7",
     "webrtc-adapter": "^8.2.3"
   }

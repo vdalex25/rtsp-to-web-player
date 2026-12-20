@@ -24,6 +24,13 @@
                 <input type="text" class="form-control" placeholder="ws://localhost:8083/stream/{uuid}/channel/0/mse?uuid={uuid}&channel=0" id="link"/>
                 <button class="btn btn-outline-secondary" type="button" onclick="play()">PLAY</button>
                 <button class="btn btn-outline-secondary" type="button" onclick="stop()">STOP</button>
+                <button class="btn btn-outline-secondary" type="button" onclick="player.pause()">PAUSE</button>
+                <button class="btn btn-outline-secondary" type="button" onclick="player.play()">RESUME</button>
+                <button class="btn btn-outline-secondary" type="button" onclick="player.toggleFullscreen()">FULLSCREEN</button>
+            </div>
+            <div class="form-check mb-3">
+                <input class="form-check-input" type="checkbox" id="force-software">
+                <label class="form-check-label" for="force-software">Always use the software decoder for H.265 and AV1 over WebSocket</label>
             </div>
             <div class="row">
                 <div class="col-12"><div id="player"></div></div>
@@ -85,6 +92,7 @@
     const play = () => {
         const link = document.getElementById("link").value.trim();
         if (!link) return;
+        player.options.softwareDecoder = document.getElementById("force-software").checked ? 'force' : true;
         player.load(link);
         //for (const p of players) p.load(link);
     };

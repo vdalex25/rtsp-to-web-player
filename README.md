@@ -26,6 +26,10 @@ npm run build
 
 it's created compiled file `dist/RTSPtoWEBPlayer.js`
 
+To play H.265 and AV1 in browsers without these codecs, also put the software decoder next to it:
+`RTSPtoWEBPlayer.decoder.js`, `RTSPtoWEBPlayer.hevc.wasm` and `RTSPtoWEBPlayer.av1.wasm`.
+They are downloaded only when needed.
+
 ## Usage
 
 Add script to your page
@@ -87,6 +91,8 @@ options = {
   autoplay: true,
   loop: false,
   hlsjsconfig: {},
+  softwareDecoder: true,
+  decoderPath: null,
 };
 ```
 
@@ -142,6 +148,26 @@ iceTransportPolicy: "all"//for option "relay" need use  turn server
 ```
 
 full list of config you can see on [RTCPeerConnection](https://developer.mozilla.org/en-US/docs/Web/API/RTCPeerConnection/RTCPeerConnection#parameters)
+
+#### `softwareDecoder`
+
+default: true
+
+Decodes H.265 and 8-bit AV1 received over WebSocket (MSE source) on the CPU and shows them on a canvas.
+
+- `true` - only when the browser cannot play the codec itself
+- `false` - never, an error message is shown instead
+- `'force'` - always, for testing
+
+In this mode there is no sound and no native video controls, and `player.video` has no data:
+use `player.pause()`, `player.play()`, `player.getImageBase64()`, `onResolutionChange` and `latency`.
+When the CPU is too slow for a live stream, playback skips to the newest keyframe.
+
+#### `decoderPath`
+
+default: null
+
+URL of the directory with the decoder files. By default they are loaded from the directory of `RTSPtoWEBPlayer.js`.
 
 #### `onWsClose`
 default: null; 
@@ -201,6 +227,22 @@ player.load(source);
 #### `destroy()`
 
 breaks all active connections and destroys the player
+
+#### `pause()`, `play()`
+
+pause and resume playback, also when the software decoder is used
+
+#### `enterFullscreen()`, `exitFullscreen()`, `toggleFullscreen()`
+
+show the player on the whole screen, also when the software decoder is used.
+Browsers allow it only from a user action, such as a click:
+
+```js
+button.addEventListener("click", () => player.toggleFullscreen());
+```
+
+`player.isFullscreen` tells whether the player is on the whole screen. On iPhone only the
+video element can go full screen, so it does not work with the software decoder.
 
 #### `control media`
 

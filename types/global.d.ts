@@ -43,6 +43,7 @@ declare module '@hevcjs/core/decoder' {
     static create(options?: { wasmBinaryUrl?: string }): Promise<HEVCDecoder>;
     feed(data: Uint8Array): void;
     drain(): HEVCFrame[];
+    flush(): HEVCFrame[];
     takeSuppressedPictures(): unknown[];
     destroy(): void;
   }

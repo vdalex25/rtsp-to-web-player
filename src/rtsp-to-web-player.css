@@ -53,3 +53,80 @@
 .RTSPtoWEBPlayer .RTSPtoWEBPlayer-overlay.display-n {
 	display: none;
 }
+
+/* Controls of a recording decoded on a canvas, where <video> controls do not work. */
+.RTSPtoWEBPlayer .RTSPtoWEBPlayer-controls {
+	position: absolute;
+	left: 0;
+	right: 0;
+	bottom: 0;
+	display: flex;
+	align-items: center;
+	gap: 8px;
+	padding: 16px 10px 6px;
+	background: linear-gradient(transparent, rgba(0, 0, 0, 0.6));
+	color: white;
+	font: 13px/1 system-ui, sans-serif;
+	opacity: 1;
+	transition: opacity 0.3s;
+}
+
+.RTSPtoWEBPlayer .RTSPtoWEBPlayer-controls--hidden {
+	opacity: 0;
+	pointer-events: none;
+}
+
+.RTSPtoWEBPlayer .RTSPtoWEBPlayer-control {
+	flex: none;
+	width: 32px;
+	height: 32px;
+	padding: 4px;
+	border: 0;
+	background: none;
+	color: inherit;
+	cursor: pointer;
+}
+
+.RTSPtoWEBPlayer .RTSPtoWEBPlayer-control svg {
+	width: 100%;
+	height: 100%;
+	fill: currentColor;
+}
+
+.RTSPtoWEBPlayer .RTSPtoWEBPlayer-time {
+	flex: none;
+	font-variant-numeric: tabular-nums;
+	white-space: nowrap;
+}
+
+.RTSPtoWEBPlayer .RTSPtoWEBPlayer-seek {
+	flex: 1;
+	min-width: 0;
+	height: 4px;
+	margin: 0 4px;
+	appearance: none;
+	-webkit-appearance: none;
+	border-radius: 2px;
+	background: linear-gradient(to right, white var(--progress, 0%), rgba(255, 255, 255, 0.35) var(--progress, 0%));
+	cursor: pointer;
+}
+
+.RTSPtoWEBPlayer .RTSPtoWEBPlayer-seek::-webkit-slider-thumb {
+	-webkit-appearance: none;
+	width: 12px;
+	height: 12px;
+	border-radius: 50%;
+	background: white;
+}
+
+.RTSPtoWEBPlayer .RTSPtoWEBPlayer-seek::-moz-range-thumb {
+	width: 12px;
+	height: 12px;
+	border: 0;
+	border-radius: 50%;
+	background: white;
+}
+
+.RTSPtoWEBPlayer .RTSPtoWEBPlayer-seek::-moz-range-track {
+	background: transparent;
+}

@@ -153,7 +153,8 @@ full list of config you can see on [RTCPeerConnection](https://developer.mozilla
 
 default: true
 
-Decodes H.265 and 8-bit AV1 received over WebSocket (MSE source) on the CPU and shows them on a canvas.
+Decodes H.265 and 8-bit AV1 on the CPU and shows them on a canvas. It works for streams received
+over WebSocket (MSE source) and for HLS recordings (VOD playlists with fMP4 segments).
 
 - `true` - only when the browser cannot play the codec itself
 - `false` - never, an error message is shown instead
@@ -162,6 +163,11 @@ Decodes H.265 and 8-bit AV1 received over WebSocket (MSE source) on the CPU and 
 In this mode there is no sound and no native video controls, and `player.video` has no data:
 use `player.pause()`, `player.play()`, `player.getImageBase64()`, `onResolutionChange` and `latency`.
 When the CPU is too slow for a live stream, playback skips to the newest keyframe.
+
+HLS recordings on a canvas get their own controls: play/pause, time, a seek bar and fullscreen;
+a click on the picture toggles playback. From a master playlist the player takes the largest
+variant up to 1080p. Live HLS, encrypted playlists and MPEG-TS segments are not decoded in
+software and go to hls.js as before.
 
 #### `decoderPath`
 
@@ -231,6 +237,16 @@ breaks all active connections and destroys the player
 #### `pause()`, `play()`
 
 pause and resume playback, also when the software decoder is used
+
+#### `seek(time)`, `currentTime`, `duration`
+
+move to a position of a recording and read it, in seconds; for HLS recordings on a canvas the time
+counts from the start of the recording
+
+```js
+player.seek(120);
+console.log(player.currentTime, player.duration);
+```
 
 #### `enterFullscreen()`, `exitFullscreen()`, `toggleFullscreen()`
 

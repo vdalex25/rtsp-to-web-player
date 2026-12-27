@@ -7,6 +7,7 @@ import {defaultOptions} from './config';
 import {createDebugLogger} from './utils/debug-logger';
 import {
 	initHlsPlayer,
+	initHlsWithSoftwareDecoder,
 	initMp4Player,
 	initMsePlayer,
 	initMsePlayerMux,
@@ -51,6 +52,9 @@ export default class RTSPtoWEBPlayer {
 			hideOverlay: this.hideOverlay,
 			debugLogger: this.debugLogger,
 			isPaused: () => this.paused,
+			play: this.play,
+			pause: this.pause,
+			toggleFullscreen: this.toggleFullscreen,
 			onDestroy: () => this.destroy(),
 		};
 	}
@@ -93,10 +97,9 @@ export default class RTSPtoWEBPlayer {
 		if (sourceType.protocol === 'http:' || sourceType.protocol === 'https:') {
 			if (source.indexOf('m3u8') !== -1) {
 				this.currentPlayerType = 'hls';
-				this.currentPlayer =
-					this.options.playback === 'shaka'
-						? initShakaPlayer(ctx, source)
-						: initHlsPlayer(ctx, source);
+				this.currentPlayer = initHlsWithSoftwareDecoder(ctx, source, () =>
+					this.options.playback === 'shaka' ? initShakaPlayer(ctx, source) : initHlsPlayer(ctx, source),
+				);
 			} else if (source.indexOf('.mp4') !== -1) {
 				this.currentPlayerType = 'mp4';
 				this.currentPlayer = initMp4Player(ctx, source);
@@ -174,18 +177,39 @@ export default class RTSPtoWEBPlayer {
 
 	/** Pauses playback, also when video is shown on a canvas. */
 	pause = (): void => {
+		const vod = this.currentPlayer?.getVod?.();
 		const canvasPlayback = this.currentPlayer?.getCanvasPlayback?.();
-		if (canvasPlayback) canvasPlayback.setPaused(true);
+		if (vod) vod.setPaused(true);
+		else if (canvasPlayback) canvasPlayback.setPaused(true);
 		else this.video.pause();
 		this.paused = true;
 	};
 
 	/** Resumes playback. A live stream on a canvas continues from the newest keyframe. */
 	play = async (): Promise<void> => {
+		const vod = this.currentPlayer?.getVod?.();
 		const canvasPlayback = this.currentPlayer?.getCanvasPlayback?.();
 		this.paused = false;
-		if (canvasPlayback) canvasPlayback.setPaused(false);
+		if (vod) vod.setPaused(false);
+		else if (canvasPlayback) canvasPlayback.setPaused(false);
 		else await this.video.play();
+	};
+
+	/** Playback position, seconds. For a recording on a canvas, from its start. */
+	get currentTime(): number {
+		return this.currentPlayer?.getVod?.()?.currentTime ?? this.video.currentTime;
+	}
+
+	/** Length of the recording, seconds; Infinity or NaN for live streams. */
+	get duration(): number {
+		return this.currentPlayer?.getVod?.()?.duration ?? this.video.duration;
+	}
+
+	/** Moves the playback position of a recording, seconds. */
+	seek = (time: number): void => {
+		const vod = this.currentPlayer?.getVod?.();
+		if (vod) vod.seek(time);
+		else this.video.currentTime = time;
 	};
 
 	/** True while the player, with a canvas if there is one, fills the screen. */

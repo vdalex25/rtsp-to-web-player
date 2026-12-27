@@ -73,6 +73,11 @@ export class Fmp4Demuxer {
 	/** moof waiting for its mdat when they come in separate messages. */
 	private pendingMoof: Uint8Array | null = null;
 
+	/** Forgets a partial fragment, e.g. after a seek. */
+	reset(): void {
+		this.pendingMoof = null;
+	}
+
 	/** Returns samples; `isInit` is true when the message (re)configured the track. */
 	push(message: Uint8Array): {isInit: boolean; samples: Sample[]} {
 		let bytes = message;

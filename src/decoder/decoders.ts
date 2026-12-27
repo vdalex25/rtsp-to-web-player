@@ -7,10 +7,12 @@ import av1Wasm from 'av1-decode-wasm';
 import type {Sample, VideoTrack} from './fmp4-demuxer';
 import type {DecodedFrame} from './messages';
 
-export type Picture = Omit<DecodedFrame, 'backlog' | 'decodeTime' | 'fullRange'>;
+export type Picture = Omit<DecodedFrame, 'backlog' | 'decodeTime' | 'fullRange' | 'epoch'>;
 
 export interface SoftwareDecoder {
 	decode(sample: Sample): Picture[];
+	/** End of stream: the pictures still held for reordering. */
+	flush(): Picture[];
 	destroy(): void;
 }
 
@@ -62,6 +64,21 @@ async function createHevcDecoder(track: VideoTrack, baseUrl: string): Promise<So
 	// Pictures come out in display order without timestamps, so each takes the
 	// smallest pending one.
 	const pending: number[] = [];
+	const toPictures = (frames: ReturnType<typeof decoder.drain>, fallbackPts: number): Picture[] => {
+		// Pictures that are never shown must not shift the timestamps.
+		pending.splice(0, decoder.takeSuppressedPictures().length);
+		return frames.map(frame => ({
+			pts: pending.shift() ?? fallbackPts,
+			width: frame.width,
+			height: frame.height,
+			chromaWidth: frame.chromaWidth,
+			chromaHeight: frame.chromaHeight,
+			bitDepth: frame.bitDepth,
+			y: frame.y,
+			u: frame.cb,
+			v: frame.cr,
+		}));
+	};
 	return {
 		decode({data, pts}) {
 			pending.push(pts);
@@ -75,19 +92,11 @@ async function createHevcDecoder(track: VideoTrack, baseUrl: string): Promise<So
 				pending.splice(pending.indexOf(pts), 1);
 				throw e;
 			}
-			// Pictures that are never shown must not shift the timestamps.
-			pending.splice(0, decoder.takeSuppressedPictures().length);
-			return frames.map(frame => ({
-				pts: pending.shift() ?? pts,
-				width: frame.width,
-				height: frame.height,
-				chromaWidth: frame.chromaWidth,
-				chromaHeight: frame.chromaHeight,
-				bitDepth: frame.bitDepth,
-				y: frame.y,
-				u: frame.cb,
-				v: frame.cr,
-			}));
+			return toPictures(frames, pts);
+		},
+		flush() {
+			const last = pending[pending.length - 1] ?? 0;
+			return toPictures(decoder.flush(), last);
 		},
 		destroy: () => decoder.destroy(),
 	};
@@ -154,6 +163,8 @@ async function createAv1Decoder(track: VideoTrack, baseUrl: string): Promise<Sof
 			module.recycleFrame(frame);
 			return [picture];
 		},
+		// dav1d here outputs every picture as soon as it is decoded.
+		flush: () => [],
 		// The worker drops the module, its memory goes with it.
 		destroy() {},
 	};

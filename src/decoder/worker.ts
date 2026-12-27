@@ -13,7 +13,7 @@ const MAX_QUEUE_BYTES = 100 * 1024 * 1024;
 /** Consecutive failures after which the stream is considered undecodable. */
 const MAX_ERRORS = 50;
 
-type Job = {sample: Sample} | {track: VideoTrack};
+type Job = {sample: Sample} | {track: VideoTrack} | {eos: true};
 
 const demuxer = new Fmp4Demuxer();
 let jobs: Job[] = [];
@@ -31,6 +31,7 @@ let track: VideoTrack | null = null;
 /** Track of the newest init segment, decoded or still queued. */
 let lastTrack: VideoTrack | null = null;
 let queueFull = false;
+let epoch = 0;
 
 const log = (message: string) => scope.postMessage({type: 'log', message});
 
@@ -78,6 +79,19 @@ function emit(frame: DecodedFrame): void {
 }
 
 async function runJob(job: Job): Promise<void> {
+	if ('eos' in job) {
+		let pictures: ReturnType<SoftwareDecoder['flush']> = [];
+		try {
+			pictures = decoder?.flush() ?? [];
+		} catch (e) {
+			log(`flush error: ${(e as Error).message}`);
+		}
+		for (const picture of pictures) {
+			emit({...picture, fullRange: track!.fullRange, backlog: 0, decodeTime: 0, epoch});
+		}
+		scope.postMessage({type: 'ended', epoch});
+		return;
+	}
 	if ('track' in job) {
 		decoder?.destroy();
 		decoder = null;
@@ -97,7 +111,7 @@ async function runJob(job: Job): Promise<void> {
 		const decodeTime = performance.now() - started;
 		errors = 0;
 		for (const picture of pictures) {
-			emit({...picture, fullRange: track!.fullRange, backlog: jobs.length, decodeTime});
+			emit({...picture, fullRange: track!.fullRange, backlog: jobs.length, decodeTime, epoch});
 		}
 	} catch (e) {
 		errors += 1;
@@ -154,6 +168,21 @@ scope.onmessage = ({data: message}) => {
 			break;
 		case 'pause':
 			paused = message.paused;
+			break;
+		case 'seek':
+			// The decoder may hold pictures of the old position: start a new one.
+			epoch = message.epoch;
+			jobs = lastTrack ? [{track: lastTrack}] : [];
+			queuedBytes = 0;
+			framesAhead = 0;
+			needKey = true;
+			decoder?.destroy();
+			decoder = null;
+			demuxer.reset();
+			updateQueueFull();
+			break;
+		case 'eos':
+			jobs.push({eos: true});
 			break;
 	}
 	void run();
